@@ -13,6 +13,14 @@
   pre{text-align:left;max-width:1000px;margin:12px auto;background:#11141f;padding:12px;overflow:auto;font-size:12px;max-height:260px}
   button{background:#7a1020;color:#fff;border:0;border-radius:8px;padding:9px 14px;cursor:pointer;margin:3px}
   .row{margin:8px}
+  #progressWrap{display:none;max-width:900px;margin:14px auto;padding:14px 16px;background:#11141f;border:1px solid #334;border-radius:12px;text-align:left}
+  #progressWrap.show{display:block}
+  #progressLabel{font-weight:700;color:#ffd75e;margin-bottom:8px}
+  #progressBarOuter{height:22px;background:#22263a;border-radius:999px;overflow:hidden;border:1px solid #445}
+  #progressBar{height:100%;width:0%;background:linear-gradient(90deg,#b3122e,#ffd75e);transition:width .15s ease}
+  #progressWrap.ok #progressBar{background:#2ecc71}
+  #progressWrap.err #progressBar{background:#e74c3c}
+  #progressDetail{margin-top:8px;font-size:13px;color:#cfd3e6;word-break:break-all}
 </style>
 </head>
 <body>
@@ -47,6 +55,11 @@ Trascina <b>sf2ce.zip</b>; facoltativo: cartella <b>sf2hd/</b> del pacchetto per
   <button id="prefetch">Prefetch combattimento (worker)</button>
   <button id="mount">Monta combattimento in MEMFS</button>
   <button id="stats">Statistiche asset</button>
+</div>
+<div id="progressWrap" aria-live="polite">
+  <div id="progressLabel">Pronto</div>
+  <div id="progressBarOuter"><div id="progressBar"></div></div>
+  <div id="progressDetail"></div>
 </div>
 <p>P1: frecce + A/S/D pugni, Z/X/C calci, Invio start, 5 coin · P2: gamepad (o IJKL + 1-6) · F fullscreen</p>
 <div id="launcher"></div>
@@ -94,6 +107,29 @@ mountTrainingPanel(document.getElementById('training'),
   { session: training, onLoadScript: loadTrainingScript, log: t => log(t) });
 const logEl = document.getElementById('log');
 const log = s => { logEl.textContent += s + '\n'; logEl.scrollTop = logEl.scrollHeight; };
+const progressWrap = document.getElementById('progressWrap');
+const progressLabel = document.getElementById('progressLabel');
+const progressBar = document.getElementById('progressBar');
+const progressDetail = document.getElementById('progressDetail');
+const fmtMB = b => (b / 1048576).toFixed(b >= 104857600 ? 0 : 1) + ' MB';
+function showProgress(label, done, total, detail = '') {
+  const pct = total > 0 ? Math.min(100, Math.round(done / total * 100)) : 0;
+  progressWrap.className = 'show';
+  progressLabel.textContent = label + ' — ' + pct + '%';
+  progressBar.style.width = pct + '%';
+  progressDetail.textContent = detail;
+}
+function progressOk(label, detail = '') {
+  progressWrap.className = 'show ok';
+  progressLabel.textContent = '✓ OK — ' + label;
+  progressBar.style.width = '100%';
+  progressDetail.textContent = detail;
+}
+function progressErr(label, detail = '') {
+  progressWrap.className = 'show err';
+  progressLabel.textContent = '✗ Errore — ' + label;
+  progressDetail.textContent = detail;
+}
 let mod = null, renderer = null, rendererKind = 'nessuno', running = false, raf = 0, last = 0, acc = 0;
 let hdBase = '', audioCtx = null, audioNode = null, frameCount = 0;
 let store = null, pakClient = null;
@@ -228,14 +264,25 @@ async function loadRom(f) {
 document.getElementById('hddir').onclick = () => document.getElementById('hdfiles').click();
 document.getElementById('hdfiles').onchange = async e => {
   if (!mod) return; let n = 0, bytes = 0;
-  for (const f of e.target.files) {
-    const rel = f.webkitRelativePath.replace(/^[^/]+\//, ''); // togli radice scelta
-    if (!/^(sf2hd\.ini|catalog-v20\.bin|paks\/|guias\/)/.test(rel) && !rel.endsWith('.json')) continue;
-    const path = '/hd/sf2hd/' + rel;
-    mod.FS.mkdirTree(path.slice(0, path.lastIndexOf('/')));
-    mod.FS.writeFile(path, new Uint8Array(await f.arrayBuffer())); n++; bytes += f.size;
-  }
-  hdBase = '/hd'; log('HD importato in MEMFS: ' + n + ' file, ' + (bytes/1048576).toFixed(1) + ' MB (ricarica la ROM per attivarlo)');
+  const selected = [...e.target.files].filter(f => {
+    const rel = f.webkitRelativePath.replace(/^[^/]+\//, '');
+    return /^(sf2hd\.ini|catalog-v20\.bin|paks\/|guias\/)/.test(rel) || rel.endsWith('.json');
+  });
+  const totalBytes = selected.reduce((a, f) => a + f.size, 0);
+  try {
+    showProgress('Import cartella HD', 0, totalBytes, '0/' + selected.length + ' file · 0/' + fmtMB(totalBytes));
+    for (const f of selected) {
+      const rel = f.webkitRelativePath.replace(/^[^/]+\//, '');
+      const path = '/hd/sf2hd/' + rel;
+      mod.FS.mkdirTree(path.slice(0, path.lastIndexOf('/')));
+      mod.FS.writeFile(path, new Uint8Array(await f.arrayBuffer())); n++; bytes += f.size;
+      showProgress('Import cartella HD', bytes, totalBytes,
+        n + '/' + selected.length + ' file · ' + fmtMB(bytes) + '/' + fmtMB(totalBytes) + ' · ' + rel);
+    }
+    hdBase = '/hd';
+    progressOk('Cartella HD importata', n + ' file · ' + fmtMB(bytes) + ' · ricarica la ROM per attivarlo');
+    log('HD importato in MEMFS: ' + n + ' file, ' + (bytes/1048576).toFixed(1) + ' MB (ricarica la ROM per attivarlo)');
+  } catch (err) { progressErr('Import cartella HD', err.message); log('HD import errore: ' + err.message); }
 };
 document.getElementById('pakbtn').onclick = () => document.getElementById('pakfile').click();
 document.getElementById('pakfile').onchange = async e => {
@@ -306,12 +353,22 @@ async function initStorage() {
 }
 async function importItems(items, label) {
   if (!store) return log('storage non pronto');
+  const totalBytes = items.reduce((a, x) => a + (x.blob?.size || 0), 0);
   log(label + ': import di ' + items.length + ' file (locale, niente upload)…');
-  const man = await store.importFiles(items, { onProgress: p => {
-    if (p.files % 100 === 0) log('  ' + p.files + ' file, ' + (p.bytes/1048576).toFixed(0) + ' MB'); } });
-  log(`import completato: ${man.files.length} file, ${(man.totalBytes/1048576).toFixed(1)} MB, ${man.paks} pak, manifest salvato`);
-  const v = await store.verify();
-  log('verifica manifest: ok=' + v.ok + (v.missing?.length ? ' mancano ' + v.missing.join(',') : ''));
+  try {
+    showProgress('Import ' + label, 0, totalBytes, '0/' + items.length + ' file · 0/' + fmtMB(totalBytes));
+    const man = await store.importFiles(items, { onProgress: p => {
+      showProgress('Import ' + label, p.bytes, totalBytes,
+        p.files + '/' + items.length + ' file · ' + fmtMB(p.bytes) + '/' + fmtMB(totalBytes) + ' · ' + p.path);
+      if (p.files % 100 === 0) log('  ' + p.files + ' file, ' + (p.bytes/1048576).toFixed(0) + ' MB'); } });
+    showProgress('Verifica import', totalBytes, totalBytes, 'controllo manifest e file salvati…');
+    const v = await store.verify();
+    log(`import completato: ${man.files.length} file, ${(man.totalBytes/1048576).toFixed(1)} MB, ${man.paks} pak, manifest salvato`);
+    log('verifica manifest: ok=' + v.ok + (v.missing?.length ? ' mancano ' + v.missing.join(',') : ''));
+    if (v.ok) progressOk('Import completato e verificato',
+      man.files.length + ' file · ' + fmtMB(man.totalBytes) + ' · ' + man.paks + ' pak · puoi giocare');
+    else progressErr('Import non verificato', 'mancano: ' + [...(v.missing || []), ...(v.bad || [])].join(', '));
+  } catch (err) { progressErr('Import ' + label, err.message); log('import errore: ' + err.message); }
 }
 document.getElementById('pkgzip').onclick = () => document.getElementById('pkgzipfile').click();
 document.getElementById('pkgzipfile').onchange = async e => {
@@ -319,23 +376,34 @@ document.getElementById('pkgzipfile').onchange = async e => {
   try {
     const { entries, totalBytes } = await listZip(f);
     log('zip: ' + entries.length + ' entry, ' + (totalBytes/1048576).toFixed(0) + ' MB decompressi');
-    const items = [];
-    for (const en of entries) {
+    const wanted = entries.filter(en => packagePath(en.name));
+    const wantedBytes = wanted.reduce((a, en) => a + (en.raw || en.size || en.uncompressedSize || 0), 0);
+    const items = []; let extractedBytes = 0;
+    showProgress('Lettura zip', 0, wantedBytes || wanted.length, '0/' + wanted.length + ' file utili');
+    for (const en of wanted) {
       const p = packagePath(en.name);
-      if (!p) continue; // exe/launcher fuori: solo pacchetto HD
-      items.push({ path: p, blob: await readZipEntry(f, en) });
+      const blob = await readZipEntry(f, en);
+      items.push({ path: p, blob }); extractedBytes += blob.size;
+      showProgress('Lettura zip', wantedBytes ? extractedBytes : items.length,
+        wantedBytes || wanted.length,
+        items.length + '/' + wanted.length + ' file · ' + fmtMB(extractedBytes) + ' · ' + p);
       if (items.length % 100 === 0) log('  estratti ' + items.length + ' file dal zip…');
     }
     await importItems(items, 'zip ' + f.name);
-  } catch (err) { log('import zip errore: ' + err.message); }
+  } catch (err) { progressErr('Import zip', err.message); log('import zip errore: ' + err.message); }
 };
 document.getElementById('pkgdir').onclick = () => document.getElementById('pkgdirfiles').click();
 document.getElementById('pkgdirfiles').onchange = async e => {
+  const all = [...e.target.files];
   const items = [];
-  for (const f of e.target.files) {
+  showProgress('Lettura cartella', 0, all.length, '0/' + all.length + ' file esaminati');
+  all.forEach((f, i) => {
     const p = packagePath(f.webkitRelativePath || f.name);
     if (p) items.push({ path: p, blob: f });
-  }
+    if (i % 100 === 0 || i === all.length - 1)
+      showProgress('Lettura cartella', i + 1, all.length,
+        (i + 1) + '/' + all.length + ' esaminati · ' + items.length + ' utili trovati');
+  });
   await importItems(items, 'cartella');
 };
 document.getElementById('pkgverify').onclick = async () => {
@@ -354,7 +422,10 @@ document.getElementById('prefetch').onclick = async () => {
   const [p1, p2, stage] = combatSel();
   try {
     const r = await pakClient.prefetchCombat(p1, p2, stage, {
-      onProgress: p => log('  prefetch ' + p.done + '/' + p.total) });
+      onProgress: p => { showProgress('Prefetch combattimento', p.done, p.total,
+          p.done + '/' + p.total + ' texture · fallite ' + (p.failed || 0));
+        log('  prefetch ' + p.done + '/' + p.total); } });
+    progressOk('Prefetch completato', r.textures + ' texture · cache ' + fmtMB(r.cache.bytes));
     log(`prefetch ${p1} vs ${p2} stage ${stage} via ${r.mode}: ${r.textures} texture, ` +
         `${r.ms.toFixed(0)} ms, cache ${(r.cache.bytes/1048576).toFixed(1)} MB, fallite ${r.failed}`);
   } catch (err) { log('prefetch errore: ' + err.message); }
@@ -366,6 +437,10 @@ document.getElementById('mount').onclick = async () => {
   if (!man) return log('nessun manifest: importa prima il pacchetto');
   const wanted = new Set(combatPaks(p1, p2, stage).map(p => 'sf2hd/' + p));
   let n = 0, bytes = 0;
+  const mountTotal = man.files.filter(f => wanted.has(f.path) || f.path === 'sf2hd/sf2hd.ini'
+    || f.path === 'sf2hd/catalog-v20.bin' || f.path.endsWith('.json'))
+    .reduce((a, f) => a + f.size, 0);
+  showProgress('Montaggio combattimento', 0, mountTotal, 'preparo siempre + personaggi + stage…');
   for (const f of man.files) {
     const keep = wanted.has(f.path) || f.path === 'sf2hd/sf2hd.ini'
       || f.path === 'sf2hd/catalog-v20.bin' || f.path.endsWith('.json');
@@ -376,8 +451,11 @@ document.getElementById('mount').onclick = async () => {
     mod.FS.mkdirTree(path.slice(0, path.lastIndexOf('/')));
     mod.FS.writeFile(path, new Uint8Array(await blob.arrayBuffer()));
     n++; bytes += f.size;
+    showProgress('Montaggio combattimento', bytes, mountTotal,
+      n + ' file · ' + fmtMB(bytes) + '/' + fmtMB(mountTotal) + ' · ' + f.path);
   }
   hdBase = '/hd';
+  progressOk('Combattimento montato', n + ' file · ' + fmtMB(bytes) + ' · ricarica la ROM per attivarlo');
   log(`combattimento montato in MEMFS: ${n} file, ${(bytes/1048576).toFixed(1)} MB ` +
       '(solo siempre+2 personaggi+stage+json/catalogo; ricarica la ROM per attivarlo)');
 };

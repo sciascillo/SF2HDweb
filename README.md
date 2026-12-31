@@ -53,4 +53,4 @@ Link play: https://sciascillo.github.io/SF2HDweb/
 Fan project non commerciale, nei limiti della licenza FBNeo. Street Fighter
 e' un marchio Capcom; questo progetto non e' affiliato a Capcom.
 
-[![🥟 Buy me a Panzerotto](https://img.shields.io/badge/%F0%9F%A5%9F_Buy_me_a_Panzerotto-7a1622?style=for-the-badge)](https://buymeacoffee.com/sciascillo)
+ 

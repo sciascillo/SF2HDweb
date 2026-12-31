@@ -16,10 +16,10 @@
 
 namespace {
 std::string g_zip;
-bool g_ready = false;
+bool g_ready = false; int g_fb_w = 384, g_fb_h = 224;
 std::vector<uint8_t> g_fb, g_state;
 std::vector<int16_t> g_audio;
-struct In { UINT8 val = 0; UINT16 sval = 0; std::string name; int player = 0, bit = -1; };
+struct In { UINT8 *target = nullptr; UINT16 *starget = nullptr; std::string name; int player = 0, bit = -1; };
 std::vector<In> g_inputs;
 int bit_for(const std::string &n, int &player) {
     player = n.rfind("P2", 0) == 0 ? 1 : 0;
@@ -78,31 +78,40 @@ int sf2web_init(const char *zip_path, const char *hd_base) {
         char *name = BurnDrvGetTextA(DRV_NAME);
         if (name && strcmp(name, "sf2ce") == 0) { found = true; break; } }
     if (!found) return 3;
-    INT32 w = 384, h = 224; BurnDrvGetVisibleSize(&w, &h);
-    nBurnBpp = 4; nBurnPitch = w * 4;
-    g_fb.assign((size_t)nBurnPitch * h, 0); pBurnDraw = g_fb.data();
+    INT32 w = 384, h = 224; BurnDrvGetVisibleSize(&w, &h); g_fb_w = w; g_fb_h = h;
+    nBurnBpp = 4;
+    // Senza questo BurnHighCol resta il filler FBNeo (~0): palette tutta
+    // bianca e framebuffer uniforme 0xff nonostante emulazione corretta.
+    BurnHighCol = [](INT32 r, INT32 g, INT32 b, INT32) -> UINT32 {
+        return ((UINT32)(r & 255) << 16) | ((UINT32)(g & 255) << 8) | (UINT32)(b & 255);
+    }; // high_col24
+    nBurnPitch = w * 4;
+    // Capacita' con margine: BurnDrvInit porta nBurnSoundLen a 805
+    // campioni (FPS reali sf2ce); allocare rate/60=800 corrompeva heap.
+    g_fb.assign((size_t)nBurnPitch * (h + 16), 0); pBurnDraw = g_fb.data();
     nBurnSoundRate = 48000; nBurnSoundLen = nBurnSoundRate / 60;
-    g_audio.assign((size_t)nBurnSoundLen * 2, 0); pBurnSoundOut = g_audio.data();
+    g_audio.assign((size_t)(nBurnSoundRate / 30) * 2, 0); pBurnSoundOut = g_audio.data();
     BurnExtLoadRom = load_rom;
     if (hd_base && *hd_base) sf2web::hd_init(hd_base, 1);
     if (BurnDrvInit() != 0) return 4;
     g_inputs.clear();
     for (UINT32 i = 0;; i++) { BurnInputInfo ii;
         if (BurnDrvGetInputInfo(&ii, i) != 0) break;
-        g_inputs.emplace_back(); In &in = g_inputs.back();
-        in.name = ii.szName ? ii.szName : "?"; in.bit = bit_for(in.name, in.player);
-        if (ii.nType == BIT_ANALOG_ABS || ii.nType == BIT_ANALOG_REL) ii.pShortVal = &in.sval;
-        else ii.pVal = &in.val; }
+        In in; in.name = ii.szName ? ii.szName : "?"; in.bit = bit_for(in.name, in.player);
+        // pVal punta gia' alle variabili driver: conservarlo e scriverlo.
+        if (ii.nType == BIT_ANALOG_ABS || ii.nType == BIT_ANALOG_REL) in.starget = ii.pShortVal;
+        else in.target = ii.pVal;
+        g_inputs.push_back(in); }
     g_ready = true; return 0;
 }
 int sf2web_step(unsigned p1, unsigned p2) {
     if (!g_ready) return -1;
-    for (auto &in : g_inputs) in.val = (in.bit >= 0 && (((in.player ? p2 : p1) >> in.bit) & 1)) ? 1 : 0;
+    for (auto &in : g_inputs) if (in.target && in.bit >= 0) *in.target = ( (((in.player ? p2 : p1) >> in.bit) & 1)) ? 1 : 0;
     BurnDrvFrame();
     return 0;
 }
 const uint8_t *sf2web_fb() { return g_fb.data(); }
-int sf2web_fb_size() { return (int)g_fb.size(); }
+int sf2web_fb_size() { return g_fb_w * g_fb_h * 4; }
 const int16_t *sf2web_audio() { return g_audio.data(); }
 int sf2web_audio_frames() { return nBurnSoundLen; }
 const uint8_t *sf2web_list() { return sf2web::hd_list_data(); }

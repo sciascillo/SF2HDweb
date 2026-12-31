@@ -53,4 +53,5 @@ MVP HD 2-4 mesi, recomp fedele 6-12 mesi.
 
 ## Chiusura
 - [x] Fasi 0–6 completate nei limiti verificati dichiarati nei docs/FASE*.md
-- [ ] Verifica finale con Francesco: ROM/pacchetto locali, frame HD, WebGPU, online vero
+- [x] Verifica ROM/pacchetto veri in locale: partita e HD presentati (docs/VERIFICA-ROM.md)
+- [ ] Verifica finale browser Francesco: WebGPU su GPU vera, OPFS completo, online vero

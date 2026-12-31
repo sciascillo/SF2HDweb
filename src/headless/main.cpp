@@ -72,8 +72,9 @@ int main(int argc, char **argv) {
     // Glue SF2HD senza Win32: config JSON (default se manca) + host_api.
     sf2web::Host host;
     bool have_cfg = host.cfg.load_json(config_path);
-    sf2hd::compositor comp;
-    comp.set_residency(host.api(), (sf2hd::residency_mode)host.cfg.residency);
+    // Niente compositor dummy qui: con image_size presente residency=1
+    // spawnerebbe thread di caricamento e in WASM senza pthread abortisce
+    // prima ancora dell'init. Il compositor vero lo crea hd_init in sync.
     printf("glue: config %s, base_dir=%s, lingua=%s, luce=%d, musica=%d, residency=%d\n",
            have_cfg ? "caricata" : "default", host.cfg.base_dir.c_str(),
            host.cfg.language.c_str(), host.cfg.light, host.cfg.music, host.cfg.residency);
@@ -85,7 +86,7 @@ int main(int argc, char **argv) {
         if (!dump_list.empty()) { FILE *o = fopen(dump_list.c_str(), "wb");
             if (o) { fwrite(sf2web::hd_list_data(), 1, n, o); fclose(o); } }
         return n > 100 ? 0 : 5; }
-    if (!hd_base.empty()) sf2web::hd_init(hd_base, host.cfg.residency);
+    if (!hd_base.empty()) { sf2web::hd_init(hd_base, host.cfg.residency); sf2web::hd_set_gpu_ready(true); }
     BurnLibInit();
     printf("driver registrati (solo Capcom): %u\n", nBurnDrvCount);
     bool found = false;
@@ -125,12 +126,22 @@ int main(int argc, char **argv) {
     INT32 w = 384, h = 224;
     BurnDrvGetVisibleSize(&w, &h);
     nBurnBpp = 4;
+    // Senza questo BurnHighCol resta il filler FBNeo (~0): palette tutta
+    // bianca e framebuffer uniforme 0xff nonostante emulazione corretta.
+    BurnHighCol = [](INT32 r, INT32 g, INT32 b, INT32) -> UINT32 {
+        return ((UINT32)(r & 255) << 16) | ((UINT32)(g & 255) << 8) | (UINT32)(b & 255);
+    }; // high_col24
     nBurnPitch = w * 4;
-    std::vector<uint8_t> fb((size_t)nBurnPitch * h, 0);
+    // Margine obbligatorio: BurnDrvInit ricalcola nBurnSoundLen dagli FPS
+    // reali del driver (sf2ce: 805 campioni a 48 kHz, non 800). Allocare
+    // solo rate/60 faceva scrivere il driver fuori buffer -> heap corrotta
+    // e free(): invalid pointer in BurnDrvExit dopo il primo frame.
+    std::vector<uint8_t> fb((size_t)nBurnPitch * (h + 16), 0);
     pBurnDraw = fb.data();
     nBurnSoundRate = 48000;
     nBurnSoundLen = nBurnSoundRate / 60;
-    std::vector<int16_t> audio((size_t)nBurnSoundLen * 2, 0);
+    const size_t audio_capacity = (size_t)nBurnSoundRate / 30; // >2x frame reale
+    std::vector<int16_t> audio(audio_capacity * 2, 0);
     pBurnSoundOut = audio.data();
     BurnExtLoadRom = load_rom;
 
@@ -141,15 +152,18 @@ int main(int argc, char **argv) {
     }
 
     // Input: collega tutti i digitali a byte nostri, pattern sintetico.
-    struct In { UINT8 val = 0; UINT16 sval = 0; std::string name; };
+    // BurnInputInfo.pVal punta gia' alle variabili del driver (CpsInp*):
+    // va conservato e scritto quel puntatore. Assegnare ii.pVal su una
+    // copia locale non collegava nulla (input sintetici mai arrivati).
+    struct In { UINT8 *target = nullptr; UINT16 *starget = nullptr; std::string name; };
     std::vector<In> inputs;
     for (UINT32 i = 0;; i++) {
         BurnInputInfo ii;
         if (BurnDrvGetInputInfo(&ii, i) != 0) break;
-        inputs.emplace_back();
-        inputs.back().name = ii.szName ? ii.szName : "?";
-        if (ii.nType == BIT_ANALOG_ABS || ii.nType == BIT_ANALOG_REL) ii.pShortVal = &inputs.back().sval;
-        else ii.pVal = &inputs.back().val;
+        In in; in.name = ii.szName ? ii.szName : "?";
+        if (ii.nType == BIT_ANALOG_ABS || ii.nType == BIT_ANALOG_REL) in.starget = ii.pShortVal;
+        else in.target = ii.pVal;
+        inputs.push_back(in);
     }
     printf("input collegati: %zu, framebuffer %dx%d, audio %d Hz/%d campioni\n",
            inputs.size(), w, h, nBurnSoundRate, nBurnSoundLen);
@@ -158,15 +172,16 @@ int main(int argc, char **argv) {
     for (int f = 0; f < frames; f++) {
         // Pattern deterministico: coin/start ai frame 60/120, poi direzioni+pugni a rotazione.
         for (auto &in : inputs) {
-            in.val = 0;
-            if (f == 60 && in.name.find("Coin") != std::string::npos) in.val = 1;
-            if (f == 120 && in.name.find("Start") != std::string::npos) in.val = 1;
-            if (f > 180 && (f / 30) % 4 == 0 && in.name.find("Right") != std::string::npos) in.val = 1;
-            if (f > 180 && (f / 30) % 4 == 2 && in.name.find("Weak Punch") != std::string::npos) in.val = 1;
+            if (!in.target || in.name.rfind("P1 ",0)!=0 && in.name.rfind("P2 ",0)!=0) continue; // DIP/reset intatti
+            *in.target = 0;
+            if (f >= 60 && f < 75 && in.name.find("Coin") != std::string::npos) *in.target = 1;
+            if (f >= 120 && f < 135 && in.name.find("Start") != std::string::npos) *in.target = 1;
+            if (f > 180 && (f / 30) % 4 == 0 && in.name.find("Right") != std::string::npos) *in.target = 1;
+            if (f > 180 && (f / 30) % 4 == 2 && in.name.find("Weak Punch") != std::string::npos) *in.target = 1;
         }
         BurnDrvFrame();
-        hash_fb = fnv(fb.data(), fb.size(), hash_fb);
-        hash_au = fnv(audio.data(), audio.size() * 2, hash_au);
+        hash_fb = fnv(fb.data(), (size_t)nBurnPitch * h, hash_fb);
+        hash_au = fnv(audio.data(), (size_t)nBurnSoundLen * 2 * sizeof(int16_t), hash_au);
         if ((f + 1) % 120 == 0)
             printf("frame %d hash_fb=%016llx hash_audio=%016llx\n", f + 1,
                    (unsigned long long)hash_fb, (unsigned long long)hash_au);
@@ -175,10 +190,13 @@ int main(int argc, char **argv) {
            (unsigned long long)hash_fb, (unsigned long long)hash_au);
     if (!dump_frame.empty()) {
         FILE *o = fopen(dump_frame.c_str(), "wb");
-        if (o) { fwrite(fb.data(), 1, fb.size(), o); fclose(o);
+        if (o) { fwrite(fb.data(), 1, (size_t)nBurnPitch * h, o); fclose(o);
                  printf("framebuffer scritto in %s (%zu byte, %dx%d BGRA)\n",
-                        dump_frame.c_str(), fb.size(), w, h); }
+                        dump_frame.c_str(), (size_t)nBurnPitch * h, w, h); }
     }
+    if (!dump_list.empty() && sf2web::hd_list_size()) { FILE *o = fopen(dump_list.c_str(), "wb");
+        if (o) { fwrite(sf2web::hd_list_data(), 1, sf2web::hd_list_size(), o); fclose(o);
+                 printf("lista HD scritta in %s (%zu byte)\n", dump_list.c_str(), sf2web::hd_list_size()); } }
     { const auto &st = sf2web::hd_stats();
       printf("hd: hook=%llu composti=%llu presentati=%llu gpu=%llu cmds=%llu rects=%llu ragioni=%d/%d\n",
              (unsigned long long)st.hook_frames, (unsigned long long)st.composed,

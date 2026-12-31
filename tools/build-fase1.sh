@@ -89,15 +89,15 @@ build() { # $1=cxx $2=cc $3=objdir $4=extra_cflags $5=out $6=extra_ldflags
 }
 
 echo "== nativo Linux =="
-build g++ gcc "$OUT/obj-native" "" "$OUT/sf2hdweb-headless" "-lz -lm -lpthread"
+build g++ gcc "$OUT/obj-native" "" "$OUT/sf2hdweb-headless" "-lpng -lz -lm -lpthread"
 
 if [ -x work/emsdk/upstream/emscripten/em++ ]; then
   echo "== WASM (Emscripten) =="
   export EM_CONFIG="$PWD/work/emsdk/.emscripten"
   EMXX=work/emsdk/upstream/emscripten/em++
   EMCC=work/emsdk/upstream/emscripten/emcc
-  build "$EMXX" "$EMCC" "$OUT/obj-wasm" "-msimd128 -msse -msse2" \
-    "$OUT/sf2hdweb.js" "-sUSE_ZLIB=1 -sMODULARIZE=1 -sEXPORT_NAME=SF2HDweb -sEXPORTED_RUNTIME_METHODS=FS,callMain,ccall,cwrap,HEAPU8,HEAP16 -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_sf2web_init,_sf2web_step,_sf2web_fb,_sf2web_fb_size,_sf2web_audio,_sf2web_audio_frames,_sf2web_list,_sf2web_list_size,_sf2web_store_snapshot,_sf2web_store,_sf2web_store_size,_sf2web_gpu_ready,_sf2web_hd_presented,_sf2web_synthetic_list,_sf2web_save_state,_sf2web_state_data,_sf2web_load_state,_sf2web_exit -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=0"
+  build "$EMXX" "$EMCC" "$OUT/obj-wasm" "-msimd128 -msse -msse2 -sUSE_LIBPNG=1" \
+    "$OUT/sf2hdweb.js" "-sUSE_ZLIB=1 -sUSE_LIBPNG=1 -sMODULARIZE=1 -sEXPORT_NAME=SF2HDweb -sEXPORTED_RUNTIME_METHODS=FS,callMain,ccall,cwrap,HEAPU8,HEAP16 -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_sf2web_init,_sf2web_step,_sf2web_fb,_sf2web_fb_size,_sf2web_audio,_sf2web_audio_frames,_sf2web_list,_sf2web_list_size,_sf2web_store_snapshot,_sf2web_store,_sf2web_store_size,_sf2web_gpu_ready,_sf2web_hd_presented,_sf2web_synthetic_list,_sf2web_save_state,_sf2web_state_data,_sf2web_load_state,_sf2web_exit -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=0"
   cp "$OUT/sf2hdweb.js" "$OUT/sf2hdweb.wasm" web/ 2>/dev/null || true
   ls -lh "$OUT/sf2hdweb.js" "$OUT/sf2hdweb.wasm"
 else

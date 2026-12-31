@@ -141,7 +141,7 @@ function progressErr(label, detail = '') {
   progressDetail.textContent = detail;
 }
 let mod = null, renderer = null, rendererKind = 'nessuno', running = false, raf = 0, last = 0, acc = 0;
-let hdBase = '', audioCtx = null, audioNode = null, frameCount = 0;
+let hdBase = '', romFile = null, audioCtx = null, audioNode = null, frameCount = 0;
 let store = null, pakClient = null;
 const keys = new Set();
 addEventListener('keydown', e => { keys.add(e.code); if (e.code === 'KeyF') document.getElementById('cv').requestFullscreen?.(); });
@@ -175,7 +175,7 @@ async function makeRenderer() {
   if (mod) mod.ccall('sf2web_gpu_ready', null, ['number'], [rendererKind === 'WebGPU' ? 1 : 0]);
 }
 function heapSlice(ptr, size) { return mod.HEAPU8.slice(ptr, ptr + size); }
-function drawNative() { // fallback: framebuffer CPS1 scalato sul canvas HD
+function drawNative(targetId = 'cv') { // fallback: framebuffer CPS1 scalato sul canvas HD
   const size = mod.ccall('sf2web_fb_size', 'number', [], []);
   const raw = heapSlice(mod.ccall('sf2web_fb', 'number', [], []), size);
   const off = drawNative.off ||= document.createElement('canvas');
@@ -183,7 +183,7 @@ function drawNative() { // fallback: framebuffer CPS1 scalato sul canvas HD
   const img = new ImageData(384, 224);
   for (let i = 0; i < raw.length; i += 4) { img.data[i] = raw[i+2]; img.data[i+1] = raw[i+1]; img.data[i+2] = raw[i]; img.data[i+3] = 255; }
   off.getContext('2d').putImageData(img, 0, 0);
-  const ctx = document.getElementById('cv').getContext('2d');
+  const ctx = document.getElementById(targetId).getContext('2d');
   if (ctx) { ctx.imageSmoothingEnabled = false; ctx.drawImage(off, 0, 0, HD_W, HD_H); }
 }
 function presentFrame() {
@@ -198,9 +198,9 @@ function presentFrame() {
     }
     const list = parseList(heapSlice(mod.ccall('sf2web_list', 'number', [], []), listSize));
     renderer.render(list, { lights: settings.value.lights, reflections: settings.value.reflections });
+    document.getElementById('overlay').getContext('2d')?.clearRect(0, 0, HD_W, HD_H);
   } else if (rendererKind === 'Canvas2D') drawNative();
-  // WebGPU senza HD: il canvas resta all'ultimo frame HD; nativo via Canvas2D
-  // richiederebbe un secondo canvas: limite dichiarato Fase 2.
+  else drawNative('overlay'); // WebGPU senza HD presentato: nativo sopra, mai schermo nero
 }
 function pushAudio() {
   if (!audioNode) return;
@@ -232,7 +232,7 @@ function loop(t) {
   }
   if (steps) { presentFrame();
     const ov = document.getElementById('overlay').getContext('2d');
-    ov.clearRect(0, 0, HD_W, HD_H); training.overlay(ov); }
+    training.overlay(ov); }
 }
 async function startAudio() {
   if (audioCtx) { await audioCtx.resume(); return; }
@@ -261,7 +261,7 @@ drop.ondragleave = () => drop.classList.remove('over');
 drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); loadRom(e.dataTransfer.files[0]); };
 romInput.onchange = () => loadRom(romInput.files[0]);
 async function loadRom(f) {
-  if (!f || !mod) return;
+  if (!f || !mod) return; romFile = f;
   const buf = new Uint8Array(await f.arrayBuffer());
   const hash = await crypto.subtle.digest('SHA-256', buf);
   log(f.name + ' ' + buf.length + ' byte SHA-256=' +
@@ -269,7 +269,10 @@ async function loadRom(f) {
   mod.FS.writeFile('/rom.zip', buf);
   const rc = mod.ccall('sf2web_init', 'number', ['string', 'string'], ['/rom.zip', hdBase]);
   log('sf2web_init exit=' + rc + (rc === 0 ? ' (driver sf2ce pronto)' : ' (ROM incompleta?)'));
-  if (rc === 0) for (const id of ['play','pause','save','loadbtn']) document.getElementById(id).disabled = false;
+  if (rc === 0) { for (const id of ['play','pause','save','loadbtn']) document.getElementById(id).disabled = false;
+    progressOk('ROM caricata, gioco avviato', f.name + ' · premi 5 per coin, Invio per start');
+    document.getElementById('play').click(); }
+  else progressErr('ROM non riconosciuta', 'controlla che sia sf2ce.zip completo');
 }
 document.getElementById('hddir').onclick = () => document.getElementById('hdfiles').click();
 document.getElementById('hdfiles').onchange = async e => {
@@ -290,7 +293,8 @@ document.getElementById('hdfiles').onchange = async e => {
         n + '/' + selected.length + ' file · ' + fmtMB(bytes) + '/' + fmtMB(totalBytes) + ' · ' + rel);
     }
     hdBase = '/hd';
-    progressOk('Cartella HD importata', n + ' file · ' + fmtMB(bytes) + ' · ricarica la ROM per attivarlo');
+    progressOk('Cartella HD importata', n + ' file · ' + fmtMB(bytes) + (romFile ? ' · ricarico la ROM per attivare HD' : ' · ora importa la ROM'));
+    if (romFile) await loadRom(romFile);
     log('HD importato in MEMFS: ' + n + ' file, ' + (bytes/1048576).toFixed(1) + ' MB (ricarica la ROM per attivarlo)');
   } catch (err) { progressErr('Import cartella HD', err.message); log('HD import errore: ' + err.message); }
 };
@@ -465,7 +469,8 @@ document.getElementById('mount').onclick = async () => {
       n + ' file · ' + fmtMB(bytes) + '/' + fmtMB(mountTotal) + ' · ' + f.path);
   }
   hdBase = '/hd';
-  progressOk('Combattimento montato', n + ' file · ' + fmtMB(bytes) + ' · ricarica la ROM per attivarlo');
+  progressOk('Combattimento montato', n + ' file · ' + fmtMB(bytes) + (romFile ? ' · ricarico la ROM' : ''));
+  if (romFile) await loadRom(romFile);
   log(`combattimento montato in MEMFS: ${n} file, ${(bytes/1048576).toFixed(1)} MB ` +
       '(solo siempre+2 personaggi+stage+json/catalogo; ricarica la ROM per attivarlo)');
 };
@@ -612,6 +617,7 @@ async function runSelftest() {
     const list = parseList(heapSlice(mod.ccall('sf2web_list', 'number', [], []), size));
     out.cmds = list.cmds.map(c => c.kind); out.rects = list.rects.length;
     out.stats = renderer.render(list, { lights: settings.value.lights, reflections: settings.value.reflections });
+    document.getElementById('overlay').getContext('2d')?.clearRect(0, 0, HD_W, HD_H);
     if (rendererKind === 'WebGPU') await renderer.device.queue.onSubmittedWorkDone();
     out.ok = true;
   } catch (e) { out.ok = false; out.error = e.message; }

@@ -1,0 +1,536 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SF2HDweb — Fase 6 online rollback</title>
+<style>
+  body{margin:0;background:#0b0d14;color:#eee;font-family:system-ui,sans-serif;text-align:center}
+  h1{letter-spacing:.1em;color:#ffd75e;font-size:22px}
+  #drop{border:2px dashed #445;border-radius:12px;margin:12px auto;padding:20px;max-width:900px;cursor:pointer}
+  #drop.over{border-color:#ffd75e;background:#171a28}
+  canvas{width:min(96vw,1280px);aspect-ratio:1536/896;background:#000;border:1px solid #334}
+  pre{text-align:left;max-width:1000px;margin:12px auto;background:#11141f;padding:12px;overflow:auto;font-size:12px;max-height:260px}
+  button{background:#7a1020;color:#fff;border:0;border-radius:8px;padding:9px 14px;cursor:pointer;margin:3px}
+  .row{margin:8px}
+</style>
+</head>
+<body>
+<h1>SF2HDweb — Fase 6: online WebRTC rollback</h1>
+<p>ROM e asset SF2HD solo locali tuoi: niente upload, niente download.
+Trascina <b>sf2ce.zip</b>; facoltativo: cartella <b>sf2hd/</b> del pacchetto per l'HD.</p>
+<div id="drop">Rilascia sf2ce.zip oppure clicca<input type="file" id="rom" accept=".zip" hidden></div>
+<div class="row">
+  <button id="hddir">Importa cartella sf2hd/ (HD)</button>
+  <input type="file" id="hdfiles" webkitdirectory hidden>
+  <button id="pakbtn">Prova un .sf2hdpak</button>
+  <input type="file" id="pakfile" accept=".sf2hdpak" hidden>
+  <button id="play" disabled>▶ Gioca (60Hz + audio)</button>
+  <button id="pause" disabled>Pausa</button>
+  <button id="save" disabled>Salva stato</button>
+  <button id="loadbtn" disabled>Carica stato</button>
+  <input type="file" id="statefile" hidden>
+  <button id="selftest">Selftest sintetico</button>
+</div>
+<div class="row">
+  <button id="pkgzip">Importa pacchetto .zip in OPFS/IndexedDB</button>
+  <input type="file" id="pkgzipfile" accept=".zip" hidden>
+  <button id="pkgdir">Importa cartella pacchetto (persistente)</button>
+  <input type="file" id="pkgdirfiles" webkitdirectory hidden>
+  <button id="pkgverify">Verifica import</button>
+  <button id="pkgclear">Cancella import</button>
+</div>
+<div class="row">
+  <label>P1 <select id="p1"></select></label>
+  <label>P2 <select id="p2"></select></label>
+  <label>Stage <select id="stage"></select></label>
+  <button id="prefetch">Prefetch combattimento (worker)</button>
+  <button id="mount">Monta combattimento in MEMFS</button>
+  <button id="stats">Statistiche asset</button>
+</div>
+<p>P1: frecce + A/S/D pugni, Z/X/C calci, Invio start, 5 coin · P2: gamepad (o IJKL + 1-6) · F fullscreen</p>
+<div id="launcher"></div>
+<div id="training"></div>
+<div id="lobby"></div>
+<div style="position:relative;display:inline-block"><canvas id="cv" width="1536" height="896"></canvas><canvas id="overlay" width="1536" height="896" style="position:absolute;inset:0;background:transparent;border:0;pointer-events:none"></canvas></div>
+<pre id="log">caricamento…</pre>
+<script src="sf2hdweb.js"></script>
+<script type="module">
+import { WebGPURenderer, Canvas2DRenderer, parseList, parseStore, HD_W, HD_H } from './renderer.js';
+import { pakFromFile } from './pak.js';
+import { PackageStore, packagePath } from './storage.js';
+import { listZip, readZipEntry } from './zip.js';
+import { PakClient } from './pak-client.js';
+import { CHARACTERS, STAGES, combatPaks } from './pak-service.js';
+import { SettingsStore } from './settings.js';
+import { MusicEngine } from './music.js';
+import { mountLauncher } from './launcher.js';
+import { TrainingStore, TrainingSession, LuaSandbox, syntheticBus,
+         mountTrainingPanel, SAMPLE_SCRIPT } from './training.js';
+import { RollbackSession, SpectatorSession, fnv1a } from './netcode.js';
+import { PeerTransport } from './webrtc.js';
+import { mountLobby } from './lobby.js';
+const settings = new SettingsStore();
+let music = null, launcher = null;
+const trainingStore = new TrainingStore();
+const trainingBus = syntheticBus(); // RAM vera: quando il glue la espone (FASE5.md)
+let trainingSandbox = null;
+const training = new TrainingSession({ store: trainingStore });
+async function loadTrainingScript(src, name) {
+  try {
+    if (!trainingSandbox) {
+      trainingSandbox = await new LuaSandbox({ bus: trainingBus,
+        onLog: t => log('[lua] ' + t.trimEnd()),
+        getInput: p => inputBits()[p - 1] || 0,
+        getFrame: () => frameCount }).init('lua-sandbox.wasm');
+      training.sandbox = trainingSandbox;
+    }
+    trainingSandbox.load(src);
+    trainingStore.save({ enabled: true, scriptName: name });
+    log('training: script Lua caricato in sandbox: ' + name);
+  } catch (e) { log('training Lua errore: ' + e.message); }
+}
+mountTrainingPanel(document.getElementById('training'),
+  { session: training, onLoadScript: loadTrainingScript, log: t => log(t) });
+const logEl = document.getElementById('log');
+const log = s => { logEl.textContent += s + '\n'; logEl.scrollTop = logEl.scrollHeight; };
+let mod = null, renderer = null, rendererKind = 'nessuno', running = false, raf = 0, last = 0, acc = 0;
+let hdBase = '', audioCtx = null, audioNode = null, frameCount = 0;
+let store = null, pakClient = null;
+const keys = new Set();
+addEventListener('keydown', e => { keys.add(e.code); if (e.code === 'KeyF') document.getElementById('cv').requestFullscreen?.(); });
+addEventListener('keyup', e => keys.delete(e.code));
+const ACTIONS = ['up','down','left','right','lp','mp','hp','lk','mk','hk','start','coin'];
+const mapOf = p => Object.fromEntries(ACTIONS.map((a,i)=>[settings.value.controls[p][a], i]));
+let P1 = mapOf('p1'), P2 = mapOf('p2');
+settings.onChange(v => { P1 = mapOf('p1'); P2 = mapOf('p2');
+  if (music) { music.setVolume(v.musicVolume * v.masterVolume);
+    music.setEnabled(v.musicMode === 'new'); } });
+function inputBits() {
+  let p1 = 0, p2 = 0;
+  for (const [code, bit] of Object.entries(P1)) if (keys.has(code)) p1 |= 1 << bit;
+  for (const [code, bit] of Object.entries(P2)) if (keys.has(code)) p2 |= 1 << bit;
+  const gp = navigator.getGamepads?.()[0];
+  if (gp) { const b = i => gp.buttons[i]?.pressed;
+    if (b(12)) p1 |= 1; if (b(13)) p1 |= 2; if (b(14)) p1 |= 4; if (b(15)) p1 |= 8;
+    if (gp.axes[0] < -0.4) p1 |= 4; if (gp.axes[0] > 0.4) p1 |= 8;
+    if (gp.axes[1] < -0.4) p1 |= 1; if (gp.axes[1] > 0.4) p1 |= 2;
+    [2,3,5,0,1,7].forEach((btn, i) => { if (b(btn)) p1 |= 1 << (4 + i); });
+    if (b(9)) p1 |= 1 << 10; if (b(8)) p1 |= 1 << 11; }
+  return [p1, p2];
+}
+async function makeRenderer() {
+  const cv = document.getElementById('cv');
+  try { if (settings.value.renderer === 'canvas2d') throw new Error('Canvas2D da impostazioni');
+    renderer = await new WebGPURenderer(cv).init(); rendererKind = 'WebGPU'; }
+  catch (e) { log('WebGPU non disponibile (' + e.message + '): fallback Canvas2D');
+    renderer = new Canvas2DRenderer(cv); rendererKind = 'Canvas2D'; }
+  log('renderer: ' + rendererKind + ' canvas ' + HD_W + 'x' + HD_H);
+  if (mod) mod.ccall('sf2web_gpu_ready', null, ['number'], [rendererKind === 'WebGPU' ? 1 : 0]);
+}
+function heapSlice(ptr, size) { return mod.HEAPU8.slice(ptr, ptr + size); }
+function drawNative() { // fallback: framebuffer CPS1 scalato sul canvas HD
+  const size = mod.ccall('sf2web_fb_size', 'number', [], []);
+  const raw = heapSlice(mod.ccall('sf2web_fb', 'number', [], []), size);
+  const off = drawNative.off ||= document.createElement('canvas');
+  off.width = 384; off.height = 224;
+  const img = new ImageData(384, 224);
+  for (let i = 0; i < raw.length; i += 4) { img.data[i] = raw[i+2]; img.data[i+1] = raw[i+1]; img.data[i+2] = raw[i]; img.data[i+3] = 255; }
+  off.getContext('2d').putImageData(img, 0, 0);
+  const ctx = document.getElementById('cv').getContext('2d');
+  if (ctx) { ctx.imageSmoothingEnabled = false; ctx.drawImage(off, 0, 0, HD_W, HD_H); }
+}
+function presentFrame() {
+  const listSize = mod.ccall('sf2web_list_size', 'number', [], []);
+  const presented = mod.ccall('sf2web_hd_presented', 'number', [], []);
+  if (listSize > 0 && presented && renderer) {
+    if (mod.ccall('sf2web_store_snapshot', 'number', [], [])) {
+      const store = parseStore(heapSlice(mod.ccall('sf2web_store', 'number', [], []),
+                                         mod.ccall('sf2web_store_size', 'number', [], [])));
+      const added = renderer.syncStore(store);
+      if (added) log('texture store: +' + added + ' (epoch ' + store.epoch + (store.gaps ? ', gaps!' : '') + ')');
+    }
+    const list = parseList(heapSlice(mod.ccall('sf2web_list', 'number', [], []), listSize));
+    renderer.render(list, { lights: settings.value.lights, reflections: settings.value.reflections });
+  } else if (rendererKind === 'Canvas2D') drawNative();
+  // WebGPU senza HD: il canvas resta all'ultimo frame HD; nativo via Canvas2D
+  // richiederebbe un secondo canvas: limite dichiarato Fase 2.
+}
+function pushAudio() {
+  if (!audioNode) return;
+  const frames = mod.ccall('sf2web_audio_frames', 'number', [], []);
+  const ptr = mod.ccall('sf2web_audio', 'number', [], []);
+  const s16 = new Int16Array(mod.HEAPU8.buffer, ptr, frames * 2);
+  const f32 = new Float32Array(frames * 2);
+  for (let i = 0; i < f32.length; i++) f32[i] = s16[i] / 32768 * settings.value.sfxVolume * settings.value.masterVolume * (settings.value.musicMode === 'new' ? 0.85 : 1);
+  audioNode.port.postMessage(f32);
+}
+function loop(t) {
+  if (!running) return;
+  raf = requestAnimationFrame(loop);
+  if (!last) last = t;
+  acc += Math.min(t - last, 250); last = t;
+  const stepMs = 1000 / 60; let steps = 0;
+  while (acc >= stepMs && steps < 4) {
+    const [raw1, raw2] = inputBits();
+    if (netSession) { // online: input locale P1, rollback gestisce il resto
+      netSession.advance(raw1); pushAudio();
+    } else if (specSession) { // spettatore: solo frame confermati in ritardo
+      if (specSession.advance()) pushAudio();
+    } else {
+      const [p1, p2] = training.transform(raw1, raw2);
+      mod.ccall('sf2web_step', 'number', ['number', 'number'], [p1, p2]);
+      pushAudio();
+    }
+    acc -= stepMs; steps++; frameCount++;
+  }
+  if (steps) { presentFrame();
+    const ov = document.getElementById('overlay').getContext('2d');
+    ov.clearRect(0, 0, HD_W, HD_H); training.overlay(ov); }
+}
+async function startAudio() {
+  if (audioCtx) { await audioCtx.resume(); return; }
+  try { audioCtx = new AudioContext({ sampleRate: 48000 });
+    await audioCtx.audioWorklet.addModule('audio-worklet.js');
+    audioNode = new AudioWorkletNode(audioCtx, 'sf2hd-audio', { outputChannelCount: [2] });
+    audioNode.connect(audioCtx.destination); log('audio: AudioWorklet 48kHz');
+  } catch (e) { log('audio non disponibile: ' + e.message + ' (fallback: muto)'); }
+}
+SF2HDweb({ print: log, printErr: log }).then(async m => {
+  mod = m; log('modulo WASM pronto.');
+  await makeRenderer();
+  if (new URLSearchParams(location.search).has('selftest')) runSelftest();
+  initStorage().then(() => {
+    if (new URLSearchParams(location.search).has('fase3test')) runFase3Test();
+    if (new URLSearchParams(location.search).has('fase4test')) runFase4Test();
+    if (new URLSearchParams(location.search).has('fase5test')) runFase5Test();
+    mountNetLobby();
+    if (new URLSearchParams(location.search).has('fase6test')) runFase6Test();
+  }); // non bloccante: storage lento non deve fermare la pagina
+});
+const drop = document.getElementById('drop'), romInput = document.getElementById('rom');
+drop.onclick = () => romInput.click();
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); loadRom(e.dataTransfer.files[0]); };
+romInput.onchange = () => loadRom(romInput.files[0]);
+async function loadRom(f) {
+  if (!f || !mod) return;
+  const buf = new Uint8Array(await f.arrayBuffer());
+  const hash = await crypto.subtle.digest('SHA-256', buf);
+  log(f.name + ' ' + buf.length + ' byte SHA-256=' +
+      [...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, '0')).join(''));
+  mod.FS.writeFile('/rom.zip', buf);
+  const rc = mod.ccall('sf2web_init', 'number', ['string', 'string'], ['/rom.zip', hdBase]);
+  log('sf2web_init exit=' + rc + (rc === 0 ? ' (driver sf2ce pronto)' : ' (ROM incompleta?)'));
+  if (rc === 0) for (const id of ['play','pause','save','loadbtn']) document.getElementById(id).disabled = false;
+}
+document.getElementById('hddir').onclick = () => document.getElementById('hdfiles').click();
+document.getElementById('hdfiles').onchange = async e => {
+  if (!mod) return; let n = 0, bytes = 0;
+  for (const f of e.target.files) {
+    const rel = f.webkitRelativePath.replace(/^[^/]+\//, ''); // togli radice scelta
+    if (!/^(sf2hd\.ini|catalog-v20\.bin|paks\/|guias\/)/.test(rel) && !rel.endsWith('.json')) continue;
+    const path = '/hd/sf2hd/' + rel;
+    mod.FS.mkdirTree(path.slice(0, path.lastIndexOf('/')));
+    mod.FS.writeFile(path, new Uint8Array(await f.arrayBuffer())); n++; bytes += f.size;
+  }
+  hdBase = '/hd'; log('HD importato in MEMFS: ' + n + ' file, ' + (bytes/1048576).toFixed(1) + ' MB (ricarica la ROM per attivarlo)');
+};
+document.getElementById('pakbtn').onclick = () => document.getElementById('pakfile').click();
+document.getElementById('pakfile').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try { const pak = await pakFromFile(f);
+    log('pak ' + f.name + ': ' + pak.entries.length + ' texture, indice CRC ok');
+    const first = pak.entries.find(x => !(x.flags & 2));
+    const tex = await pak.decode(first);
+    log('decodifica selettiva ' + tex.name + ' ' + tex.w + 'x' + tex.h + ' CRC ok');
+    if (renderer) { const ref = { id: 0x10000001, gen: 1 };
+      if (rendererKind === 'WebGPU') renderer.store.put(ref, tex.w, tex.h, tex.argb);
+      else renderer.put(ref, tex.w, tex.h, tex.argb); }
+  } catch (err) { log('pak errore: ' + err.message); }
+};
+document.getElementById('play').onclick = async () => { await startAudio();
+  running = true; last = 0; acc = 0; raf = requestAnimationFrame(loop); log('loop 60Hz avviato'); };
+document.getElementById('pause').onclick = () => { running = false; cancelAnimationFrame(raf);
+  log('pausa a frame ' + frameCount); };
+document.getElementById('save').onclick = () => {
+  const size = mod.ccall('sf2web_save_state', 'number', [], []);
+  if (size < 0) return log('save state fallito');
+  const data = heapSlice(mod.ccall('sf2web_state_data', 'number', [], []), size);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([data])); a.download = 'sf2hdweb-state.bin'; a.click();
+  log('stato salvato: ' + size + ' byte'); };
+document.getElementById('loadbtn').onclick = () => document.getElementById('statefile').click();
+document.getElementById('statefile').onchange = async e => {
+  const buf = new Uint8Array(await e.target.files[0].arrayBuffer());
+  const ptr = mod.ccall('malloc', 'number', ['number'], [buf.length]);
+  mod.HEAPU8.set(buf, ptr);
+  const rc = mod.ccall('sf2web_load_state', 'number', ['number', 'number'], [ptr, buf.length]);
+  mod.ccall('free', null, ['number'], [ptr]);
+  log('carica stato exit=' + rc); };
+
+async function initStorage() {
+  for (const id of ['p1', 'p2']) {
+    const sel = document.getElementById(id);
+    sel.innerHTML = CHARACTERS.map(c => `<option>${c}</option>`).join('');
+  }
+  document.getElementById('p2').value = 'ken';
+  document.getElementById('stage').innerHTML =
+    Array.from({ length: STAGES }, (_, i) => `<option value="${i}">escenario-${i}</option>`).join('');
+  try {
+    store = await PackageStore.open();
+    pakClient = new PakClient(store);
+    const persisted = await store.persist();
+    const quota = await store.quota();
+    log('storage: ' + store.kind + ', persistente=' + persisted +
+        (quota?.quota ? ', quota ~' + (quota.quota / 1073741824).toFixed(1) + ' GB' : '') +
+        ', pak via ' + pakClient.mode);
+    music = new MusicEngine({ getBlob: p => store.get(p),
+      volume: settings.value.musicVolume, log });
+    music.setEnabled(settings.value.musicMode === 'new');
+    launcher = mountLauncher(document.getElementById('launcher'),
+      { settings, store, music, log,
+        onPlay: flow => { if (flow.picked[0]) {
+            document.getElementById('p1').value = flow.picked[0];
+            document.getElementById('p2').value = flow.picked[1] || 'ken'; }
+          music?.dispatch({ type:'fight', stage:+document.getElementById('stage').value });
+          document.getElementById('play').click(); },
+        onScreen: s => log('schermata: ' + s) });
+    window.__sf2launcher = launcher;
+    const v = await Promise.race([store.verify(),
+      new Promise(r => setTimeout(() => r({ ok: false, reason: 'timeout' }), 5000))]);
+    log(v.ok ? `pacchetto gia importato: ${v.files} file, ${(v.totalBytes/1048576).toFixed(0)} MB, ${v.paks} pak (${v.importedAt})`
+             : 'nessun pacchetto persistente valido: importa zip o cartella');
+  } catch (e) { log('storage non disponibile: ' + e.message); }
+}
+async function importItems(items, label) {
+  if (!store) return log('storage non pronto');
+  log(label + ': import di ' + items.length + ' file (locale, niente upload)…');
+  const man = await store.importFiles(items, { onProgress: p => {
+    if (p.files % 100 === 0) log('  ' + p.files + ' file, ' + (p.bytes/1048576).toFixed(0) + ' MB'); } });
+  log(`import completato: ${man.files.length} file, ${(man.totalBytes/1048576).toFixed(1)} MB, ${man.paks} pak, manifest salvato`);
+  const v = await store.verify();
+  log('verifica manifest: ok=' + v.ok + (v.missing?.length ? ' mancano ' + v.missing.join(',') : ''));
+}
+document.getElementById('pkgzip').onclick = () => document.getElementById('pkgzipfile').click();
+document.getElementById('pkgzipfile').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const { entries, totalBytes } = await listZip(f);
+    log('zip: ' + entries.length + ' entry, ' + (totalBytes/1048576).toFixed(0) + ' MB decompressi');
+    const items = [];
+    for (const en of entries) {
+      const p = packagePath(en.name);
+      if (!p) continue; // exe/launcher fuori: solo pacchetto HD
+      items.push({ path: p, blob: await readZipEntry(f, en) });
+      if (items.length % 100 === 0) log('  estratti ' + items.length + ' file dal zip…');
+    }
+    await importItems(items, 'zip ' + f.name);
+  } catch (err) { log('import zip errore: ' + err.message); }
+};
+document.getElementById('pkgdir').onclick = () => document.getElementById('pkgdirfiles').click();
+document.getElementById('pkgdirfiles').onchange = async e => {
+  const items = [];
+  for (const f of e.target.files) {
+    const p = packagePath(f.webkitRelativePath || f.name);
+    if (p) items.push({ path: p, blob: f });
+  }
+  await importItems(items, 'cartella');
+};
+document.getElementById('pkgverify').onclick = async () => {
+  if (!store) return;
+  const v = await store.verify();
+  log('verifica: ' + JSON.stringify(v));
+};
+document.getElementById('pkgclear').onclick = async () => {
+  if (!store) return;
+  await store.clear(); log('import persistente cancellato');
+};
+const combatSel = () => [document.getElementById('p1').value,
+  document.getElementById('p2').value, +document.getElementById('stage').value];
+document.getElementById('prefetch').onclick = async () => {
+  if (!pakClient) return log('storage non pronto');
+  const [p1, p2, stage] = combatSel();
+  try {
+    const r = await pakClient.prefetchCombat(p1, p2, stage, {
+      onProgress: p => log('  prefetch ' + p.done + '/' + p.total) });
+    log(`prefetch ${p1} vs ${p2} stage ${stage} via ${r.mode}: ${r.textures} texture, ` +
+        `${r.ms.toFixed(0)} ms, cache ${(r.cache.bytes/1048576).toFixed(1)} MB, fallite ${r.failed}`);
+  } catch (err) { log('prefetch errore: ' + err.message); }
+};
+document.getElementById('mount').onclick = async () => {
+  if (!store || !mod) return log('storage/WASM non pronti');
+  const [p1, p2, stage] = combatSel();
+  const man = await store.manifest();
+  if (!man) return log('nessun manifest: importa prima il pacchetto');
+  const wanted = new Set(combatPaks(p1, p2, stage).map(p => 'sf2hd/' + p));
+  let n = 0, bytes = 0;
+  for (const f of man.files) {
+    const keep = wanted.has(f.path) || f.path === 'sf2hd/sf2hd.ini'
+      || f.path === 'sf2hd/catalog-v20.bin' || f.path.endsWith('.json');
+    if (!keep) continue;
+    const blob = await store.get(f.path);
+    if (!blob) { log('manca in storage: ' + f.path); continue; }
+    const path = '/hd/' + f.path;
+    mod.FS.mkdirTree(path.slice(0, path.lastIndexOf('/')));
+    mod.FS.writeFile(path, new Uint8Array(await blob.arrayBuffer()));
+    n++; bytes += f.size;
+  }
+  hdBase = '/hd';
+  log(`combattimento montato in MEMFS: ${n} file, ${(bytes/1048576).toFixed(1)} MB ` +
+      '(solo siempre+2 personaggi+stage+json/catalogo; ricarica la ROM per attivarlo)');
+};
+document.getElementById('stats').onclick = async () => {
+  if (!pakClient) return;
+  log('asset stats: ' + JSON.stringify(await pakClient.stats()));
+};
+
+
+// ---- Fase 6: online rollback ----
+let netSession = null, specSession = null, specPeers = [], lobby = null;
+function emuAdapter() {
+  return {
+    save() { const size = mod.ccall('sf2web_save_state', 'number', [], []);
+      return size < 0 ? new Uint8Array(0)
+        : heapSlice(mod.ccall('sf2web_state_data', 'number', [], []), size); },
+    load(bytes) { const ptr = mod.ccall('malloc', 'number', ['number'], [bytes.length]);
+      mod.HEAPU8.set(bytes, ptr);
+      mod.ccall('sf2web_load_state', 'number', ['number', 'number'], [ptr, bytes.length]);
+      mod.ccall('free', null, ['number'], [ptr]); },
+    step(p1, p2) { mod.ccall('sf2web_step', 'number', ['number', 'number'], [p1, p2]); },
+    checksum() { const size = mod.ccall('sf2web_save_state', 'number', [], []);
+      return size < 0 ? 0 : fnv1a(heapSlice(
+        mod.ccall('sf2web_state_data', 'number', [], []), size)); },
+    musicSave: () => music ? music.netSave() : null,
+    musicLoad: st => { music?.netLoad(st); },
+  };
+}
+function mountNetLobby() {
+  lobby = mountLobby(document.getElementById('lobby'), {
+    characters: CHARACTERS, stages: STAGES, log,
+    setConfig: c => { document.getElementById('p1').value = c.p1;
+      document.getElementById('p2').value = c.p2;
+      document.getElementById('stage').value = c.stage; },
+    onSpectatorPeer: peer => { specPeers.push(peer);
+      log('spettatore connesso: gli inoltro stato + input confermati');
+      if (netSession) peer.sendControl(netSession.makeResync()); },
+    onStart: async ({ transport, isHost, spectator, config }) => {
+      document.getElementById('p1').value = config.p1;
+      document.getElementById('p2').value = config.p2;
+      document.getElementById('stage').value = config.stage;
+      await startAudio();
+      if (spectator) {
+        specSession = new SpectatorSession({ adapter: emuAdapter(), log });
+        lobby.onNetControl = msg => specSession.receive(msg);
+        log('modalita spettatore: attendo stato e input confermati dall host');
+      } else {
+        netSession = new RollbackSession({ adapter: emuAdapter(),
+          localPlayer: isHost ? 0 : 1, inputDelay: config.delay, log,
+          send: m => transport.send(m),
+          onConfirmed: (f, p1, p2) => { for (const sp of specPeers)
+            sp.sendControl({ t: 'spec', frame: f, p1, p2 }); },
+          onDesync: f => { log('DESYNC frame ' + f + (isHost
+            ? ': invio resync al guest' : ': chiedo resync all host'));
+            if (isHost) transport.sendControl(netSession.makeResync());
+            else transport.sendControl({ t: 'desync', frame: f }); } });
+        lobby.onNetMessage = m => netSession.receive(m);
+        lobby.onNetControl = msg => {
+          if (msg.t === 'resync') netSession.applyResync(msg);
+          if (msg.t === 'desync' && isHost)
+            transport.sendControl(netSession.makeResync()); };
+        music?.dispatch({ type: 'fight', stage: config.stage });
+        log(`partita online avviata: sei ${isHost ? 'P1 host' : 'P2 guest'}, ` +
+            `delay ${config.delay} frame, ${config.p1} vs ${config.p2} stage ${config.stage}`);
+      }
+      running = true; last = 0; acc = 0; raf = requestAnimationFrame(loop);
+    } });
+  window.__sf2lobby = lobby;
+}
+async function runFase6Test() { // loopback WebRTC reale nella stessa pagina
+  const out = { lobby: !!document.querySelector('#lobby .lobby') };
+  try {
+    const got = [];
+    const host = new PeerTransport({ stun: [], log,
+      onMessage: m => got.push(['host', m]) });
+    const guest = new PeerTransport({ stun: [], log,
+      onMessage: m => got.push(['guest', m]) });
+    const offer = await host.createOffer();
+    const answer = await guest.acceptOffer(offer);
+    await host.acceptAnswer(answer);
+    for (let i = 0; i < 50 && !(host.connected && guest.connected); i++)
+      await new Promise(r => setTimeout(r, 100));
+    out.connected = host.connected && guest.connected;
+    host.send({ t: 'in', inputs: [[0, 16]], sum: null });
+    guest.send({ t: 'in', inputs: [[0, 32]], sum: null });
+    await new Promise(r => setTimeout(r, 500));
+    out.messages = got.length;
+    const ping = await host.ping(3);
+    out.pingMs = ping ? Math.round(ping.pingMs * 10) / 10 : null;
+    out.ok = out.lobby && out.connected && out.messages === 2;
+    host.close(); guest.close();
+  } catch (e) { out.ok = false; out.error = e.message; }
+  window.__sf2fase6 = out; log('FASE6TEST ' + JSON.stringify(out));
+}
+
+async function runFase3Test() { // sintetico: OPFS write/verify/worker/clear
+  const out = { storage: store?.kind, mode: pakClient?.mode };
+  try {
+    await store.importFiles([
+      { path: 'sf2hd/sf2hd.ini', blob: new Blob(['[test]\n']) },
+      { path: 'sf2hd/paks/siempre.sf2hdpak', blob: new Blob([new Uint8Array(1024)]) },
+    ]);
+    const v = await store.verify();
+    out.verify = v.ok; out.files = v.files; out.paks = v.paks;
+    out.stats = (await pakClient.stats()).mode;
+    await store.clear();
+    out.cleared = (await store.manifest()) === null;
+    out.ok = out.verify && out.cleared;
+  } catch (e) { out.ok = false; out.error = e.message; }
+  window.__sf2fase3 = out;
+  log('FASE3TEST ' + JSON.stringify(out));
+}
+async function runFase4Test() {
+  const out = { launcher: !!launcher, screen: launcher?.flow.screen,
+    settings: settings.value.language, music: !!music };
+  try { await launcher.show('select'); out.select = launcher.flow.screen;
+    launcher.flow.input('confirm', 0); await launcher.show(launcher.flow.screen);
+    out.afterPick = launcher.flow.screen; out.picked = launcher.flow.picked;
+    out.ok = out.launcher && out.select === 'select' && !!out.picked[0];
+  } catch (e) { out.ok = false; out.error = e.message; }
+  window.__sf2fase4 = out; log('FASE4TEST ' + JSON.stringify(out));
+}
+async function runFase5Test() {
+  const out = { panel: !!document.querySelector('#training .training') };
+  try {
+    await loadTrainingScript(SAMPLE_SCRIPT, 'campione');
+    trainingBus.write(0xFF1000, 2, 144);
+    const [p1, p2] = training.transform(0x10, 0x200);
+    out.p1 = p1; out.p2dummy = p2; out.gui = trainingSandbox.guiQueue.length;
+    out.ok = out.panel && out.gui === 2 && p2 === 0;
+  } catch (e) { out.ok = false; out.error = e.message; }
+  window.__sf2fase5 = out; log('FASE5TEST ' + JSON.stringify(out));
+}
+async function runSelftest() {
+  const out = { renderer: rendererKind };
+  try {
+    // texture sintetica 64x64 a scacchiera (nessun asset vero)
+    const argb = new Uint8Array(64 * 64 * 4);
+    for (let y = 0; y < 64; y++) for (let x = 0; x < 64; x++) { const i = (y * 64 + x) * 4;
+      const c = ((x >> 3) + (y >> 3)) & 1; argb[i] = c ? 40 : 220; argb[i+1] = 120; argb[i+2] = c ? 220 : 40; argb[i+3] = 255; }
+    const ref = { id: 0x10000001, gen: 1 };
+    if (rendererKind === 'WebGPU') renderer.store.put(ref, 64, 64, argb); else renderer.put(ref, 64, 64, argb);
+    const size = mod.ccall('sf2web_synthetic_list', 'number', ['number'], [1]);
+    const list = parseList(heapSlice(mod.ccall('sf2web_list', 'number', [], []), size));
+    out.cmds = list.cmds.map(c => c.kind); out.rects = list.rects.length;
+    out.stats = renderer.render(list, { lights: settings.value.lights, reflections: settings.value.reflections });
+    if (rendererKind === 'WebGPU') await renderer.device.queue.onSubmittedWorkDone();
+    out.ok = true;
+  } catch (e) { out.ok = false; out.error = e.message; }
+  window.__sf2test = out;
+  log('SELFTEST ' + JSON.stringify(out));
+}
+document.getElementById('selftest').onclick = runSelftest;
+</script>
+</body>
+</html>

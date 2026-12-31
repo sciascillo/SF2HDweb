@@ -1,0 +1,15 @@
+# Asset estratti dai pak SF2HD e musica: restano locali, non si versionano.
+# La demo autosufficiente e' demo/SF2HDweb-demo.html (asset incorporati).
+demo/assets/
+*.zip
+*.sf2hdpak
+*.rom
+sf2ce.zip
+work/
+
+work/
+web/sf2hdweb.js
+web/sf2hdweb.wasm
+*.s2rp
+*.s2jb
+web/lua-sandbox.wasm
